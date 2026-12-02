@@ -1,0 +1,192 @@
+name: Sync OpenTelemetry Artifacts (linux/amd64)
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 2 * * 1" # Weekly on Monday at 02:00 UTC
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-otel-artifacts
+  cancel-in-progress: false
+
+jobs:
+  sync-otel:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Ensure skopeo and git identity
+        run: |
+          set -euo pipefail
+          command -v skopeo >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y skopeo)
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Create nested folder structure (prevent GitHub UI path collapsing)
+        run: |
+          set -euo pipefail
+          mkdir -p \
+            opentelemetry/collector/contrib/container \
+            opentelemetry/collector/contrib/rpm \
+            opentelemetry/autoinstrumentation/java \
+            opentelemetry/autoinstrumentation/python
+
+          for dir in \
+            opentelemetry \
+            opentelemetry/collector \
+            opentelemetry/collector/contrib \
+            opentelemetry/autoinstrumentation
+          do
+            touch "${dir}/.gitkeep"
+          done
+
+          git add opentelemetry
+          if ! git diff --cached --quiet; then
+            git commit -m "Initialize nested opentelemetry folder structure"
+            git push
+          fi
+
+      - name: Sync Container Images (linux/amd64 -> .tar.gz)
+        run: |
+          set -euo pipefail
+
+          filter_tags() {
+            local min_ver="$1"
+            local mode="$2"
+            python3 - "$min_ver" "$mode" <<'EOF'
+          import re, sys
+
+          min_ver, mode = sys.argv[1], sys.argv[2]
+
+          def parse(v):
+              if mode == "pep440":
+                  m = re.match(r"^(\d+)\.(\d+)(?:\.(\d+)|b(\d+))$", v)
+                  if not m:
+                      return None
+                  maj, mn, patch, beta = m.groups()
+                  return (int(maj), int(mn), 1, int(patch)) if patch is not None else (int(maj), int(mn), 0, int(beta))
+              m = re.match(r"^(\d+)\.(\d+)\.(\d+)$", v)
+              return tuple(int(x) for x in m.groups()) if m else None
+
+          min_key = parse(min_ver)
+          matches = []
+          for line in sys.stdin:
+              tag = line.strip()
+              key = parse(tag)
+              if key is not None and key >= min_key:
+                  matches.append((key, tag))
+
+          for _, tag in sorted(matches, key=lambda x: x[0]):
+              print(tag)
+          EOF
+          }
+
+          sync_image() {
+            local image="$1"
+            local min_ver="$2"
+            local mode="$3"
+            local out_dir="$4"
+            local file_prefix="$5"
+
+            echo "=== Checking tags for ${image} (>= ${min_ver}) ==="
+            mapfile -t tags < <(skopeo list-tags "docker://${image}" | jq -r '.Tags[]' | filter_tags "$min_ver" "$mode")
+
+            for tag in "${tags[@]}"; do
+              local out_file="${out_dir}/${file_prefix}_${tag}_linux_amd64.tar.gz"
+              if [ -f "$out_file" ]; then
+                echo "Skipping ${out_file} (already exists)"
+                continue
+              fi
+
+              echo "Pulling ${image}:${tag} (linux/amd64)..."
+              docker pull --platform linux/amd64 "${image}:${tag}"
+              docker save "${image}:${tag}" | gzip -9 > "${out_file}.tmp"
+              mv "${out_file}.tmp" "${out_file}"
+              docker rmi "${image}:${tag}" >/dev/null 2>&1 || true
+
+              git add "$out_file"
+              git commit -m "Add ${file_prefix}:${tag} (linux/amd64)"
+              git push
+            done
+          }
+
+          sync_image \
+            "ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib" \
+            "0.148.0" \
+            "semver" \
+            "opentelemetry/collector/contrib/container" \
+            "opentelemetry-collector-contrib"
+
+          sync_image \
+            "ghcr.io/open-telemetry/opentelemetry-operator/autoinstrumentation-java" \
+            "2.27.0" \
+            "semver" \
+            "opentelemetry/autoinstrumentation/java" \
+            "autoinstrumentation-java"
+
+          sync_image \
+            "ghcr.io/open-telemetry/opentelemetry-operator/autoinstrumentation-python" \
+            "0.64b0" \
+            "pep440" \
+            "opentelemetry/autoinstrumentation/python" \
+            "autoinstrumentation-python"
+
+      - name: Sync Collector Contrib RPMs (linux_amd64, raw .rpm)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          out_dir="opentelemetry/collector/contrib/rpm"
+
+          mapfile -t release_tags < <(
+            gh api --paginate repos/open-telemetry/opentelemetry-collector-releases/releases \
+              --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' | \
+            python3 - "v0.148.0" <<'EOF'
+          import re, sys
+
+          def parse(v):
+              m = re.match(r"^v(\d+)\.(\d+)\.(\d+)$", v)
+              return tuple(int(x) for x in m.groups()) if m else None
+
+          min_key = parse(sys.argv[1])
+          matches = []
+          for line in sys.stdin:
+              tag = line.strip()
+              key = parse(tag)
+              if key is not None and key >= min_key:
+                  matches.append((key, tag))
+
+          for _, tag in sorted(matches, key=lambda x: x[0]):
+              print(tag)
+          EOF
+          )
+
+          for tag in "${release_tags[@]}"; do
+            ver="${tag#v}"
+            rpm_name="otelcol-contrib_${ver}_linux_amd64.rpm"
+            out_file="${out_dir}/${rpm_name}"
+
+            if [ -f "$out_file" ]; then
+              echo "Skipping ${out_file} (already exists)"
+              continue
+            fi
+
+            url="https://github.com/open-telemetry/opentelemetry-collector-releases/releases/download/v${ver}/${rpm_name}"
+            echo "Downloading ${url}..."
+            if curl -fSL --retry 3 "$url" -o "${out_file}.tmp"; then
+              mv "${out_file}.tmp" "${out_file}"
+              git add "$out_file"
+              git commit -m "Add ${rpm_name}"
+              git push
+            else
+              rm -f "${out_file}.tmp"
+              echo "Warning: RPM not found for ${tag}, skipping."
+            fi
+          done
