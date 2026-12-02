@@ -1,0 +1,159 @@
+name: Sync OTel Collector Contrib RPM (amd64)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-otel-collector-contrib-rpm
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      GIT_LFS_SKIP_SMUDGE: "1"
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      UPSTREAM_REPO: open-telemetry/opentelemetry-collector-releases
+      MIN_VER: "0.148.0"
+      TARGET_DIR: opentelemetry/collector/contrib/rpm
+
+    steps:
+      - name: Checkout repository (LFS pointers only to save bandwidth & disk)
+        uses: actions/checkout@v4
+        with:
+          lfs: false
+
+      - name: Sync raw linux_amd64 RPMs to Git LFS
+        run: |
+          set -euo pipefail
+
+          BRANCH="$(git rev-parse --abbrev-ref HEAD)"
+          STAGE_DIR="$(mktemp -d)"
+          trap 'rm -rf "$STAGE_DIR"' EXIT
+
+          command -v git-lfs >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y git-lfs)
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git lfs install --local --skip-smudge
+
+          push_with_retry() {
+            local attempt
+            for attempt in 1 2 3 4 5; do
+              if git push origin "HEAD:${BRANCH}"; then
+                rm -rf .git/lfs/objects/*
+                return 0
+              fi
+              if [ "$attempt" -eq 5 ]; then
+                echo "::error::Failed to push after 5 attempts."
+                return 1
+              fi
+              echo "Push conflict (attempt ${attempt}/5); rebasing and retrying..."
+              sleep $((attempt * 3))
+              git pull --rebase --autostash origin "${BRANCH}"
+            done
+          }
+
+          # Ensure Git LFS tracking for archives and RPMs
+          touch .gitattributes
+          grep -qxF '*.tar.gz filter=lfs diff=lfs merge=lfs -text' .gitattributes || git lfs track "*.tar.gz"
+          grep -qxF '*.rpm filter=lfs diff=lfs merge=lfs -text' .gitattributes || git lfs track "*.rpm"
+
+          # Ensure nested folder structure (prevents GitHub UI path collapsing)
+          mkdir -p "$TARGET_DIR"
+          for DIR in opentelemetry opentelemetry/collector opentelemetry/collector/contrib; do
+            touch "${DIR}/.gitkeep"
+          done
+
+          git add .gitattributes opentelemetry/.gitkeep opentelemetry/collector/.gitkeep opentelemetry/collector/contrib/.gitkeep
+          if ! git diff --cached --quiet; then
+            git commit -m "Ensure Git LFS rules and nested opentelemetry folders"
+            push_with_retry
+          fi
+
+          # Query exact RPM asset metadata (filename, expected byte size, download URL) from GitHub Releases API
+          RAW_TSV="${STAGE_DIR}/rpm_assets.tsv"
+          gh api --paginate "repos/${UPSTREAM_REPO}/releases?per_page=100" \
+            --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name as $tag | .assets[] | select(.name == ("otelcol-contrib_" + ($tag | ltrimstr("v")) + "_linux_amd64.rpm")) | [$tag, .name, (.size | tostring), .browser_download_url] | @tsv' \
+            > "$RAW_TSV"
+
+          mapfile -t ASSETS < <(python3 - "$MIN_VER" "$RAW_TSV" <<'PY'
+          import re, sys
+
+          def parse(v):
+              m = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", v)
+              return tuple(int(x) for x in m.groups()) if m else None
+
+          min_key = parse(sys.argv[1])
+          seen = {}
+          with open(sys.argv[2], "r", encoding="utf-8") as f:
+              for line in f:
+                  parts = line.rstrip("\n").split("\t")
+                  if len(parts) != 4:
+                      continue
+                  tag, name, size, url = parts
+                  key = parse(tag)
+                  if key is not None and key >= min_key:
+                      seen[key] = f"{tag.lstrip('v')}\t{name}\t{size}\t{url}"
+
+          for key in sorted(seen):
+              print(seen[key])
+          PY
+          )
+
+          if [ "${#ASSETS[@]}" -eq 0 ]; then
+            echo "::error::No RPM assets matched >= ${MIN_VER} in ${UPSTREAM_REPO}"
+            exit 1
+          fi
+
+          echo "Matched ${#ASSETS[@]} RPM releases."
+          FAILED=0
+
+          for ROW in "${ASSETS[@]}"; do
+            IFS=$'\t' read -r VER RPM_NAME EXPECTED_SIZE URL <<< "$ROW"
+            OUT="${TARGET_DIR}/${RPM_NAME}"
+
+            if [ -s "$OUT" ]; then
+              echo "Skipping ${RPM_NAME} (already exists)"
+              continue
+            fi
+
+            TMP_RPM="${STAGE_DIR}/${RPM_NAME}"
+            rm -f "$TMP_RPM"
+
+            echo "Downloading ${RPM_NAME} (${EXPECTED_SIZE} bytes)..."
+            if ! curl -fSL --retry 4 --retry-delay 5 --retry-all-errors "$URL" -o "$TMP_RPM"; then
+              echo "::error::Failed to download ${URL}"
+              rm -f "$TMP_RPM"
+              FAILED=$((FAILED + 1))
+              continue
+            fi
+
+            ACTUAL_SIZE="$(stat -c%s "$TMP_RPM")"
+            if [ "$ACTUAL_SIZE" != "$EXPECTED_SIZE" ]; then
+              echo "::error::Size mismatch for ${RPM_NAME} (got ${ACTUAL_SIZE}, expected ${EXPECTED_SIZE})"
+              rm -f "$TMP_RPM"
+              FAILED=$((FAILED + 1))
+              continue
+            fi
+
+            if ! file -b "$TMP_RPM" | grep -qi "RPM"; then
+              echo "::error::Downloaded file ${RPM_NAME} is not a valid RPM binary"
+              rm -f "$TMP_RPM"
+              FAILED=$((FAILED + 1))
+              continue
+            fi
+
+            mv "$TMP_RPM" "$OUT"
+            git add "$OUT"
+            git commit -m "Add ${RPM_NAME}"
+            push_with_retry
+          done
+
+          if [ "$FAILED" -gt 0 ]; then
+            echo "::error::Completed with ${FAILED} failed RPM(s)."
+            exit 1
+          fi
