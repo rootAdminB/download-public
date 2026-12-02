@@ -118,11 +118,11 @@ jobs:
           )
 
           if [ "${#VERSIONS[@]}" -eq 0 ]; then
-            echo "::error::No tags matched >= ${MIN_VER} for${REPO}"
+            echo "::error::No tags matched >= ${MIN_VER} for ${REPO}"
             exit 1
           fi
 
-          echo "Matched ${#VERSIONS[@]} versions (${VERSIONS[0]} ->${VERSIONS[-1]})"
+          echo "Matched ${#VERSIONS[@]} versions (${VERSIONS[0]} -> ${VERSIONS[-1]})"
           FAILED=0
 
           for VER in "${VERSIONS[@]}"; do
@@ -138,8 +138,8 @@ jobs:
 
             PULLED=false
             for attempt in 1 2 3; do
-              echo "Pulling ${REPO}:${VER} (linux/amd64) [attempt${attempt}/3]..."
-              if crane pull "${REPO}:${VER}" "$TMP_TAR" --platform linux/amd64; then
+              echo "Pulling ${REPO}:${VER} (linux/amd64) [attempt ${attempt}/3]..."
+              if crane pull --platform linux/amd64 "${REPO}:${VER}" "$TMP_TAR"; then
                 PULLED=true
                 break
               fi
@@ -154,7 +154,7 @@ jobs:
             fi
 
             gzip -f "$TMP_TAR"
-            if ! gzip -t "$TMP_GZ" \vert{}\vert{} ! tar -tzf "$TMP_GZ" >/dev/null; then
+            if ! gzip -dc "$TMP_GZ" | tar -tf - >/dev/null; then
               echo "::error::Integrity check failed for ${TMP_GZ}"
               rm -f "$TMP_GZ"
               FAILED=$((FAILED + 1))
@@ -163,7 +163,7 @@ jobs:
 
             mv "$TMP_GZ" "$OUT"
             git add "$OUT"
-            git commit -m "Add ${ARTIFACT_NAME}${VER} (linux/amd64)"
+            git commit -m "Add ${ARTIFACT_NAME} ${VER} (linux/amd64)"
             push_with_retry
           done
 
