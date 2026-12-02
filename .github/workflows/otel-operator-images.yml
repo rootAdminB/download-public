@@ -1,0 +1,69 @@
+name: Export OpenTelemetry Operator amd64 Images
+
+on:
+  workflow_dispatch:
+    inputs:
+      min_version:
+        description: 'Minimum version to include (inclusive)'
+        default: '0.151.0'
+        required: true
+      use_colon_in_name:
+        description: 'Use literal colon (opentelemetry-operator:0.151.0-linux-amd64.tar.gz)?'
+        type: boolean
+        default: true
+
+jobs:
+  export-otel-images:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Crane
+        uses: imjasonh/setup-crane@v0.4
+
+      - name: Pull linux/amd64 images (0.151.0 to latest) and push to folder
+        run: |
+          REPO="ghcr.io/open-telemetry/opentelemetry-operator/opentelemetry-operator"
+          TARGET_DIR="open-telemetry/opentelemetry-operator"
+          MIN_VER="${{ inputs.min_version }}"
+
+          mkdir -p "$TARGET_DIR"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@://github.com"
+
+          echo "Fetching tags from $REPO..."
+          # Filter strictly X.Y.Z tags (e.g., 0.151.0, 0.152.0 ... 0.164.0) to avoid duplicating v0.151.0 / 0.151 aliases
+          ALL_VERSIONS=$(crane ls "$REPO" | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V)
+
+          for VER in $ALL_VERSIONS; do
+            # Skip versions older than MIN_VER using version-aware sort
+            LOWEST=$(printf "%s\n%s\n" "$MIN_VER" "$VER" | sort -V | head -n1)
+            if [ "$LOWEST" != "$MIN_VER" ]; then
+              continue
+            fi
+
+            if [ "${{ inputs.use_colon_in_name }}" = "true" ]; then
+              OUT="${TARGET_DIR}/opentelemetry-operator:${VER}-linux-amd64.tar"
+            else
+              OUT="${TARGET_DIR}/opentelemetry-operator-${VER}-linux-amd64.tar"
+            fi
+
+            # Skip if already committed in an earlier run
+            if [ -f "${OUT}.gz" ]; then
+              echo "Skipping $VER (already exists in repo)"
+              continue
+            fi
+
+            echo "Pulling ${REPO}:${VER} (linux/amd64)..."
+            crane pull "${REPO}:${VER}" "$OUT" --platform linux/amd64
+            gzip -f "$OUT"
+
+            # Commit and push each version individually so large batches never hit push size limits
+            git add "${OUT}.gz"
+            git commit -m "Add opentelemetry-operator:${VER} (linux/amd64)"
+            git push
+          done
