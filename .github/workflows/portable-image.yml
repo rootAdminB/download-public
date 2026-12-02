@@ -1,47 +1,58 @@
-name: Export Portable amd64 Image (.tar.gz)
+name: Export All Cert-Manager amd64 Images
 
 on:
   workflow_dispatch:
     inputs:
-      image:
-        description: 'Container image to export'
-        default: 'quay.io/jetstack/cert-manager-controller:v1.21.3'
-        required: true
-      release_tag:
-        description: 'GitHub Release version tag'
+      version:
+        description: 'cert-manager version tag'
         default: 'v1.21.3'
         required: true
+      use_colon_in_name:
+        description: 'Use literal colon (image:v1.21.3-amd64.tar.gz)? Set false for Windows-safe hyphen'
+        type: boolean
+        default: true
 
 jobs:
-  export-and-release:
+  export-to-repo:
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Install Crane
         uses: imjasonh/setup-crane@v0.4
 
-      - name: Pull linux/amd64 image and compress to .tar.gz
+      - name: Pull all 5 linux/amd64 images and compress
         run: |
-          # Automatically create a clean filename like cert-manager-controller-v1.21.3-amd64.tar.gz
-          CLEAN_NAME=$(echo "${{ inputs.image }}" | awk -F'/' '{print $NF}' | tr ':' '-')
-          FILENAME="${CLEAN_NAME}-amd64.tar"
-          
-          crane pull "${{ inputs.image }}" "$FILENAME" --platform linux/amd64
-          gzip "$FILENAME"
-          
-          echo "ARCHIVE=${FILENAME}.gz" >> $GITHUB_ENV
+          mkdir -p images
+          VER="${{ inputs.version }}"
+          IMAGES=(
+            "cert-manager-controller"
+            "cert-manager-webhook"
+            "cert-manager-cainjector"
+            "cert-manager-acmesolver"
+            "cert-manager-startupapicheck"
+          )
 
-      - name: Publish to Public GitHub Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          for IMG in "${IMAGES[@]}"; do
+            SRC="quay.io/jetstack/${IMG}:${VER}"
+            if [ "${{ inputs.use_colon_in_name }}" = "true" ]; then
+              OUT="images/${IMG}:${VER}-linux-amd64.tar"
+            else
+              OUT="images/${IMG}-${VER}-linux-amd64.tar"
+            fi
+
+            echo "Pulling $SRC (linux/amd64)..."
+            crane pull "$SRC" "$OUT" --platform linux/amd64
+            gzip -f "$OUT"
+          done
+
+      - name: Commit portable .tar.gz files to repository
         run: |
-          # Create the release if it doesn't exist yet, or attach/overwrite the file if it does
-          if gh release view "${{ inputs.release_tag }}" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release upload "${{ inputs.release_tag }}" "${{ env.ARCHIVE }}" --clobber --repo "${{ github.repository }}"
-          else
-            gh release create "${{ inputs.release_tag }}" "${{ env.ARCHIVE }}" \
-              --repo "${{ github.repository }}" \
-              --title "Portable Images (${{ inputs.release_tag }} - linux/amd64)" \
-              --notes "Portable **linux/amd64** container image archive.\n\n### How to load:\n- **Docker / Podman:** \`docker load -i ${{ env.ARCHIVE }}\`\n- **Kubernetes (containerd):** \`gunzip -c ${{ env.ARCHIVE }} | sudo ctr -n k8s.io images import -\`"
-          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add images/*.tar.gz
+          git diff --staged --quiet || git commit -m "Add cert-manager ${{ inputs.version }} linux/amd64 images"
+          git push
