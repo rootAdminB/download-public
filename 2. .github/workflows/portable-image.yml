@@ -1,0 +1,47 @@
+name: Export Portable amd64 Image (.tar.gz)
+
+on:
+  workflow_dispatch:
+    inputs:
+      image:
+        description: 'Container image to export'
+        default: 'quay.io/jetstack/cert-manager-controller:v1.21.3'
+        required: true
+      release_tag:
+        description: 'GitHub Release version tag'
+        default: 'v1.21.3'
+        required: true
+
+jobs:
+  export-and-release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Install Crane
+        uses: imjasonh/setup-crane@v0.4
+
+      - name: Pull linux/amd64 image and compress to .tar.gz
+        run: |
+          # Automatically create a clean filename like cert-manager-controller-v1.21.3-amd64.tar.gz
+          CLEAN_NAME=$(echo "${{ inputs.image }}" | awk -F'/' '{print $NF}' | tr ':' '-')
+          FILENAME="${CLEAN_NAME}-amd64.tar"
+          
+          crane pull "${{ inputs.image }}" "$FILENAME" --platform linux/amd64
+          gzip "$FILENAME"
+          
+          echo "ARCHIVE=${FILENAME}.gz" >> $GITHUB_ENV
+
+      - name: Publish to Public GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # Create the release if it doesn't exist yet, or attach/overwrite the file if it does
+          if gh release view "${{ inputs.release_tag }}" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "${{ inputs.release_tag }}" "${{ env.ARCHIVE }}" --clobber --repo "${{ github.repository }}"
+          else
+            gh release create "${{ inputs.release_tag }}" "${{ env.ARCHIVE }}" \
+              --repo "${{ github.repository }}" \
+              --title "Portable Images (${{ inputs.release_tag }} - linux/amd64)" \
+              --notes "Portable **linux/amd64** container image archive.\n\n### How to load:\n- **Docker / Podman:** \`docker load -i ${{ env.ARCHIVE }}\`\n- **Kubernetes (containerd):** \`gunzip -c ${{ env.ARCHIVE }} | sudo ctr -n k8s.io images import -\`"
+          fi
