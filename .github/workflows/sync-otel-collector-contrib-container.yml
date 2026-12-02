@@ -1,0 +1,173 @@
+name: Sync OTel Collector Contrib Container (amd64)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: read
+
+concurrency:
+  group: sync-otel-collector-contrib-container
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      GIT_LFS_SKIP_SMUDGE: "1"
+      REPO: ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib
+      ARTIFACT_NAME: opentelemetry-collector-contrib
+      MIN_VER: "0.148.0"
+      TARGET_DIR: opentelemetry/collector/contrib/container
+
+    steps:
+      - name: Checkout repository (LFS pointers only to save bandwidth & disk)
+        uses: actions/checkout@v4
+        with:
+          lfs: false
+
+      - name: Install Crane
+        uses: imjasonh/setup-crane@v0.4
+
+      - name: Authenticate to GHCR (higher rate limits)
+        run: |
+          set -euo pipefail
+          crane auth login ghcr.io -u "${{ github.actor }}" -p "${{ secrets.GITHUB_TOKEN }}" || true
+
+      - name: Sync linux/amd64 images to Git LFS
+        run: |
+          set -euo pipefail
+
+          BRANCH="$(git rev-parse --abbrev-ref HEAD)"
+          STAGE_DIR="$(mktemp -d)"
+          trap 'rm -rf "$STAGE_DIR"' EXIT
+
+          command -v git-lfs >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y git-lfs)
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git lfs install --local --skip-smudge
+
+          push_with_retry() {
+            local attempt
+            for attempt in 1 2 3 4 5; do
+              if git push origin "HEAD:${BRANCH}"; then
+                rm -rf .git/lfs/objects/*
+                return 0
+              fi
+              if [ "$attempt" -eq 5 ]; then
+                echo "::error::Failed to push after 5 attempts."
+                return 1
+              fi
+              echo "Push conflict (attempt ${attempt}/5); rebasing and retrying..."
+              sleep $((attempt * 3))
+              git pull --rebase --autostash origin "${BRANCH}"
+            done
+          }
+
+          # Ensure Git LFS tracking for archives and RPMs
+          touch .gitattributes
+          grep -qxF '*.tar.gz filter=lfs diff=lfs merge=lfs -text' .gitattributes || git lfs track "*.tar.gz"
+          grep -qxF '*.rpm filter=lfs diff=lfs merge=lfs -text' .gitattributes || git lfs track "*.rpm"
+
+          # Ensure nested folder structure (prevents GitHub UI path collapsing)
+          mkdir -p "$TARGET_DIR"
+          for DIR in opentelemetry opentelemetry/collector opentelemetry/collector/contrib; do
+            touch "${DIR}/.gitkeep"
+          done
+
+          git add .gitattributes opentelemetry/.gitkeep opentelemetry/collector/.gitkeep opentelemetry/collector/contrib/.gitkeep
+          if ! git diff --cached --quiet; then
+            git commit -m "Ensure Git LFS rules and nested opentelemetry folders"
+            push_with_retry
+          fi
+
+          # Fetch tags with retries
+          RAW_TAGS="${STAGE_DIR}/raw_tags.txt"
+          for attempt in 1 2 3; do
+            if crane ls "$REPO" > "$RAW_TAGS"; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::Failed to list tags from ${REPO}"
+              exit 1
+            fi
+            sleep $((attempt * 5))
+          done
+
+          mapfile -t VERSIONS < <(python3 - "$MIN_VER" "$RAW_TAGS" <<'PY'
+          import re, sys
+
+          def parse(v):
+              m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", v)
+              return tuple(int(x) for x in m.groups()) if m else None
+
+          min_key = parse(sys.argv[1])
+          seen = {}
+          with open(sys.argv[2], "r", encoding="utf-8") as f:
+              for line in f:
+                  tag = line.strip()
+                  key = parse(tag)
+                  if key is not None and key >= min_key:
+                      seen[key] = tag
+
+          for key in sorted(seen):
+              print(seen[key])
+          PY
+          )
+
+          if [ "${#VERSIONS[@]}" -eq 0 ]; then
+            echo "::error::No tags matched >= ${MIN_VER} for${REPO}"
+            exit 1
+          fi
+
+          echo "Matched ${#VERSIONS[@]} versions (${VERSIONS[0]} ->${VERSIONS[-1]})"
+          FAILED=0
+
+          for VER in "${VERSIONS[@]}"; do
+            OUT="${TARGET_DIR}/${ARTIFACT_NAME}-${VER}-linux-amd64.tar.gz"
+            if [ -s "$OUT" ]; then
+              echo "Skipping ${VER} (already exists)"
+              continue
+            fi
+
+            TMP_TAR="${STAGE_DIR}/${ARTIFACT_NAME}-${VER}-linux-amd64.tar"
+            TMP_GZ="${TMP_TAR}.gz"
+            rm -f "$TMP_TAR" "$TMP_GZ"
+
+            PULLED=false
+            for attempt in 1 2 3; do
+              echo "Pulling ${REPO}:${VER} (linux/amd64) [attempt${attempt}/3]..."
+              if crane pull "${REPO}:${VER}" "$TMP_TAR" --platform linux/amd64; then
+                PULLED=true
+                break
+              fi
+              rm -f "$TMP_TAR"
+              sleep $((attempt * 5))
+            done
+
+            if [ "$PULLED" != "true" ]; then
+              echo "::error::Failed to pull ${REPO}:${VER} (linux/amd64); skipping so remaining versions continue."
+              FAILED=$((FAILED + 1))
+              continue
+            fi
+
+            gzip -f "$TMP_TAR"
+            if ! gzip -t "$TMP_GZ" \vert{}\vert{} ! tar -tzf "$TMP_GZ" >/dev/null; then
+              echo "::error::Integrity check failed for ${TMP_GZ}"
+              rm -f "$TMP_GZ"
+              FAILED=$((FAILED + 1))
+              continue
+            fi
+
+            mv "$TMP_GZ" "$OUT"
+            git add "$OUT"
+            git commit -m "Add ${ARTIFACT_NAME}${VER} (linux/amd64)"
+            push_with_retry
+          done
+
+          if [ "$FAILED" -gt 0 ]; then
+            echo "::error::Completed with ${FAILED} failed version(s)."
+            exit 1
+          fi
