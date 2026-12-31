@@ -144,7 +144,7 @@ jobs:
               exit 1
             fi
             ADDED=$((ADDED + 1))
-            rm -f .git/lfs/objects/*
+            git lfs prune --force || echo "Warning: Git LFS cleanup skipped"
             echo "Successfully pushed ${VER}"
           done < "$RUNNER_TEMP/yace-versions.txt"
           echo "Summary: added=${ADDED}, skipped=${SKIPPED}, failed=${FAILED}"
