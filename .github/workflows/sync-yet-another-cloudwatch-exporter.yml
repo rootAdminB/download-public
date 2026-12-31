@@ -23,92 +23,135 @@ jobs:
       TARGET_DIR: prometheus/yet-another-cloudwatch-exporter/container
 
     steps:
-      - name: Checkout repository (LFS pointers only to save bandwidth & disk)
+      - name: Checkout repository
         uses: actions/checkout@v4
         with:
           lfs: false
+          persist-credentials: true
 
       - name: Install Crane
         uses: imjasonh/setup-crane@v0.4
 
-      - name: Authenticate to GHCR (higher rate limits)
-        run: |
-          set -euo pipefail
-          crane auth login ghcr.io -u "${{ github.actor }}" -p "${{ secrets.GITHUB_TOKEN }}" || true
-
-      - name: Sync linux/amd64 images to Git LFS
+      - name: Authenticate to GHCR
         shell: bash
         run: |
           set -euo pipefail
-          BRANCH="$(git branch --show-current)"
-          STAGE_DIR="$(mktemp -d)"
-          trap 'rm -rf "$STAGE_DIR"' EXIT
+          echo "${{ secrets.GITHUB_TOKEN }}" | crane auth login ghcr.io --username "${{ github.actor }}" --password-stdin
 
-          command -v git-lfs >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y git-lfs)
+      - name: Initialize Git LFS and directories
+        shell: bash
+        run: |
+          set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git lfs install --local --skip-smudge
-
-          push_with_retry() {
-            local attempt
-            for attempt in 1 2 3 4 5; do
-              if git push origin "HEAD:${BRANCH}"; then
-                rm -rf .git/lfs/objects/*
-                return 0
-              fi
-              if [ "$attempt" -eq 5 ]; then
-                echo "::error::Failed to push after 5 attempts."
-                return 1
-              fi
-              echo "Push conflict (attempt ${attempt}/5); rebasing and retrying..."
-              sleep $((attempt * 3))
-              git pull --rebase --autostash origin "${BRANCH}"
-            done
-          }
-
-          touch .gitattributes
-          grep -qxF '*.tar.gz filter=lfs diff=lfs merge=lfs -text' .gitattributes || git lfs track "*.tar.gz"
           mkdir -p "$TARGET_DIR"
-          for DIR in prometheus prometheus/yet-another-cloudwatch-exporter; do
-            touch "${DIR}/.gitkeep"
-          done
+          touch prometheus/.gitkeep prometheus/yet-another-cloudwatch-exporter/.gitkeep
+          git lfs track "${TARGET_DIR}/*.tar.gz"
           git add .gitattributes prometheus/.gitkeep prometheus/yet-another-cloudwatch-exporter/.gitkeep
           if ! git diff --cached --quiet; then
-            git commit -m "Ensure Git LFS rules and nested Prometheus folders"
-            push_with_retry
+            git commit -m "Configure YACE container archive storage"
+            git push origin "HEAD:${GITHUB_REF_NAME}"
           fi
 
-          RAW_TAGS="${STAGE_DIR}/raw_tags.txt"
-          for attempt in 1 2 3; do
-            if crane ls "$REPO" > "$RAW_TAGS"; then
-              break
+      - name: Discover eligible image tags
+        shell: bash
+        run: |
+          set -euo pipefail
+          crane ls "$REPO" > "$RUNNER_TEMP/yace-tags.txt"
+          echo "Registry returned $(wc -l < "$RUNNER_TEMP/yace-tags.txt") tags"
+          python3 -c '
+          import os, re
+          from pathlib import Path
+          minimum = tuple(map(int, os.environ["MIN_VER"].split(".")))
+          tags = Path(os.environ["RUNNER_TEMP"], "yace-tags.txt").read_text().splitlines()
+          selected = {}
+          for tag in tags:
+              m = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", tag.strip())
+              if m:
+                  version = tuple(map(int, m.groups()))
+                  if version >= minimum:
+                      selected.setdefault(version, tag.strip())
+          output = [selected[v] for v in sorted(selected)]
+          Path(os.environ["RUNNER_TEMP"], "yace-versions.txt").write_text("\n".join(output) + ("\n" if output else ""))
+          print("Eligible versions:", len(output))
+          print("First:", output[0] if output else "none")
+          print("Last:", output[-1] if output else "none")
+          '
+          if [ ! -s "$RUNNER_TEMP/yace-versions.txt" ]; then
+            echo "::error::No eligible image tags >= $MIN_VER found. Check registry tag format."
+            head -n 30 "$RUNNER_TEMP/yace-tags.txt"
+            exit 1
+          fi
+
+      - name: Download, verify and push linux/amd64 archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE_DIR="$(mktemp -d)"
+          trap 'rm -rf "$STAGE_DIR"' EXIT
+          FAILED=0
+          ADDED=0
+          SKIPPED=0
+          while IFS= read -r VER; do
+            [ -n "$VER" ] || continue
+            OUT="${TARGET_DIR}/${ARTIFACT_NAME}-${VER}-linux-amd64.tar.gz"
+            if [ -s "$OUT" ]; then
+              echo "Skipping existing: $OUT"
+              SKIPPED=$((SKIPPED + 1))
+              continue
             fi
-            if [ "$attempt" -eq 3 ]; then
-              echo "::error::Failed to list tags from ${REPO}"
+            TMP_TAR="${STAGE_DIR}/image.tar"
+            TMP_GZ="${TMP_TAR}.gz"
+            rm -f "$TMP_TAR" "$TMP_GZ"
+            PULLED=false
+            for attempt in 1 2 3; do
+              echo "Pulling ${REPO}:${VER} for linux/amd64 (attempt ${attempt}/3)"
+              if crane pull --platform linux/amd64 "${REPO}:${VER}" "$TMP_TAR"; then
+                PULLED=true
+                break
+              fi
+              rm -f "$TMP_TAR"
+              sleep $((attempt * 5))
+            done
+            if [ "$PULLED" != true ]; then
+              echo "::error::Unable to pull ${VER}"
+              FAILED=$((FAILED + 1))
+              continue
+            fi
+            gzip -f "$TMP_TAR"
+            if ! gzip -t "$TMP_GZ" || ! gzip -dc "$TMP_GZ" | tar -tf - > /dev/null; then
+              echo "::error::Archive verification failed: ${VER}"
+              FAILED=$((FAILED + 1))
+              rm -f "$TMP_GZ"
+              continue
+            fi
+            mv "$TMP_GZ" "$OUT"
+            git add "$OUT"
+            git commit -m "Add ${ARTIFACT_NAME} ${VER} (linux/amd64)"
+            PUSHED=false
+            for attempt in 1 2 3 4 5; do
+              if git push origin "HEAD:${GITHUB_REF_NAME}"; then
+                PUSHED=true
+                break
+              fi
+              echo "Push failed, rebasing (attempt ${attempt}/5)"
+              sleep $((attempt * 3))
+              git pull --rebase origin "$GITHUB_REF_NAME"
+            done
+            if [ "$PUSHED" != true ]; then
+              echo "::error::Failed to push ${VER}"
               exit 1
             fi
-            sleep $((attempt * 5))
-          done
-
-          mapfile -t VERSIONS < <(python3 - "$MIN_VER" "$RAW_TAGS" <<'PYCODE'
-          import re, sys
-          def parse(v):
-              m = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", v)
-              return tuple(int(x) for x in m.groups()) if m else None
-          min_key = parse(sys.argv[1])
-          seen = {}
-          with open(sys.argv[2], "r", encoding="utf-8") as f:
-              for line in f:
-                  tag = line.strip()
-                  key = parse(tag)
-                  if key is not None and key >= min_key:
-                      seen.setdefault(key, tag)
-          for key in sorted(seen):
-              print(seen[key])
-          PYCODE
-          )
-
-          if [ "${#VERSIONS[@]}" -eq 0 ]; then
-            echo "::error::No tags matched >= ${MIN_VER} for ${REPO}"
+            ADDED=$((ADDED + 1))
+            rm -f .git/lfs/objects/*
+            echo "Successfully pushed ${VER}"
+          done < "$RUNNER_TEMP/yace-versions.txt"
+          echo "Summary: added=${ADDED}, skipped=${SKIPPED}, failed=${FAILED}"
+          if [ "$FAILED" -gt 0 ]; then
+            exit 1
+          fi
+          if [ "$ADDED" -eq 0 ] && [ "$SKIPPED" -eq 0 ]; then
+            echo "::error::No image versions were processed"
             exit 1
           fi
